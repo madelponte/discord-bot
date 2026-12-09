@@ -30,11 +30,46 @@ class AsyncContextManager:
 
 
 class TypingContext:
+    def __init__(self, error=None):
+        self.error = error
+
     async def __aenter__(self):
+        if self.error is not None:
+            raise self.error
         return self
 
     async def __aexit__(self, exc_type, exc, traceback):
         return False
+
+
+class FakeStreamReader:
+    """Minimal StreamReader stand-in supporting read() and readline(max_line_length=)."""
+
+    def __init__(self, *, chunks=None, lines=None, error=None):
+        self._chunks = list(chunks or [])
+        self._lines = list(lines or [])
+        self._error = error
+
+    async def read(self, n=-1):
+        if not self._chunks:
+            if self._error is not None:
+                raise self._error
+            return b""
+        chunk = self._chunks.pop(0)
+        if n > 0 and len(chunk) > n:
+            self._chunks.insert(0, chunk[n:])
+            return chunk[:n]
+        return chunk
+
+    async def readline(self, *, max_line_length=None):
+        if not self._lines:
+            if self._error is not None:
+                raise self._error
+            return b""
+        line = self._lines.pop(0)
+        if max_line_length is not None and len(line) > max_line_length:
+            raise aiohttp.http_exceptions.LineTooLong(line[:20].decode(errors="replace"), str(max_line_length))
+        return line
 
 
 class RawResponse:
@@ -44,10 +79,11 @@ class RawResponse:
 
 
 class FakeChannel:
-    def __init__(self, history_messages=None, history_error=None):
+    def __init__(self, history_messages=None, history_error=None, typing_error=None):
         self.id = 99
         self.history_messages = history_messages or []
         self.history_error = history_error
+        self.typing_error = typing_error
         self.send = AsyncMock()
 
     async def history(self, *, limit, before):
@@ -57,7 +93,7 @@ class FakeChannel:
             yield message
 
     def typing(self):
-        return TypingContext()
+        return TypingContext(self.typing_error)
 
 
 class FakeMessage:
@@ -221,9 +257,15 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_entry_point_runs_and_handles_keyboard_interrupt(self):
         env = {"DISCORD_TOKEN": "test"}
-        with patch.dict(os.environ, env, clear=True), patch("asyncio.run") as run:
+        with patch.dict(os.environ, env, clear=True), patch("asyncio.run", return_value=0) as run:
             runpy.run_path(bot.__file__, run_name="__main__")
             run.assert_called_once()
+            run.call_args.args[0].close()
+
+        with patch.dict(os.environ, env, clear=True), patch("asyncio.run", return_value=1) as run:
+            with self.assertRaises(SystemExit) as cm:
+                runpy.run_path(bot.__file__, run_name="__main__")
+            self.assertEqual(cm.exception.code, 1)
             run.call_args.args[0].close()
 
         with patch.dict(os.environ, env, clear=True), patch(
@@ -289,20 +331,27 @@ class HttpSessionTests(unittest.IsolatedAsyncioTestCase):
 class QueryLlmTests(unittest.IsolatedAsyncioTestCase):
     """Non-streamed (JSON body) replies, plus behaviour shared with streaming."""
 
-    def response(self, *, status=200, data=None, text="error"):
+    def response(self, *, status=200, data=None, text="error", raw=None, chunks=None):
+        if chunks is None:
+            if raw is not None:
+                chunks = [raw]
+            elif status != 200:
+                chunks = [text.encode()]
+            else:
+                chunks = [json.dumps(data).encode()]
         response = SimpleNamespace(
             status=status,
             content_type="application/json",
-            text=AsyncMock(return_value=text),
-            json=AsyncMock(return_value=data),
+            content=FakeStreamReader(chunks=chunks),
         )
         session = SimpleNamespace(post=Mock(return_value=AsyncContextManager(response)))
         return response, session
 
     async def test_success_builds_expected_request(self):
-        response, session = self.response(
-            data={"choices": [{"message": {"content": " answer "}}]}
-        )
+        payload_bytes = json.dumps({"choices": [{"message": {"content": " answer "}}]}).encode()
+        # Split across two chunks to verify bounded multi-chunk reads.
+        mid = len(payload_bytes) // 2
+        _, session = self.response(chunks=[payload_bytes[:mid], payload_bytes[mid:]])
         messages = [{"role": "user", "content": "question"}]
         with patch.object(bot, "get_http_session", AsyncMock(return_value=session)):
             result = await bot.query_llm(messages)
@@ -315,7 +364,6 @@ class QueryLlmTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(payload["stream"], True)
         self.assertEqual(payload["temperature"], 0.7)
         self.assertEqual(payload["messages"][1:], messages)
-        response.json.assert_awaited_once_with(content_type=None)
 
     async def test_max_tokens_is_sent_only_when_configured(self):
         _, session = self.response(data={"choices": [{"message": {"content": "answer"}}]})
@@ -353,6 +401,26 @@ class QueryLlmTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("503", result)
         self.assertNotIn("backend unavailable", result)
 
+        # Oversized non-200 error bodies are read boundedly instead of buffered in full.
+        tail = Mock(side_effect=AssertionError("should stop reading after error preview limit"))
+        reader = FakeStreamReader(chunks=[b"e" * (bot.API_ERROR_BODY_LIMIT + 50)])
+        original_read = reader.read
+
+        async def guarded_read(n=-1):
+            if not reader._chunks:
+                tail()
+            return await original_read(n)
+
+        reader.read = guarded_read
+        oversized_resp = SimpleNamespace(status=502, content_type="text/html", content=reader)
+        oversized_session = SimpleNamespace(
+            post=Mock(return_value=AsyncContextManager(oversized_resp))
+        )
+        with patch.object(bot, "get_http_session", AsyncMock(return_value=oversized_session)):
+            result = await bot.query_llm([])
+        self.assertEqual(result, bot.MSG_API_ERROR)
+        tail.assert_not_called()
+
     async def test_unexpected_response_shapes(self):
         for data in ({}, {"choices": []}, {"choices": [None]}):
             with self.subTest(data=data):
@@ -360,6 +428,21 @@ class QueryLlmTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(bot, "get_http_session", AsyncMock(return_value=session)):
                     result = await bot.query_llm([])
                 self.assertIn("unexpected response", result)
+
+    async def test_non_streamed_invalid_json_and_oversized_body(self):
+        for raw in (b"<html>oops</html>", b"\xff\xfe"):
+            with self.subTest(raw=raw):
+                _, session = self.response(raw=raw)
+                with patch.object(bot, "get_http_session", AsyncMock(return_value=session)):
+                    result = await bot.query_llm([])
+                self.assertEqual(result, bot.MSG_API_UNEXPECTED)
+
+        _, session = self.response(raw=b"x" * 64)
+        with (
+            patch.object(bot, "API_MAX_STREAM_BYTES", 32),
+            patch.object(bot, "get_http_session", AsyncMock(return_value=session)),
+        ):
+            self.assertEqual(await bot.query_llm([]), bot.MSG_API_ERROR)
 
     async def test_empty_blank_and_non_text_replies(self):
         for reply in (None, "", "   "):
@@ -425,13 +508,11 @@ class StreamingQueryLlmTests(unittest.IsolatedAsyncioTestCase):
     """Server-sent-event replies, the normal path now that requests stream."""
 
     async def query(self, lines, error=None):
-        async def content():
-            for line in lines:
-                yield line
-            if error is not None:
-                raise error
-
-        response = SimpleNamespace(status=200, content_type="text/event-stream", content=content())
+        response = SimpleNamespace(
+            status=200,
+            content_type="text/event-stream",
+            content=FakeStreamReader(lines=lines, error=error),
+        )
         session = SimpleNamespace(post=Mock(return_value=AsyncContextManager(response)))
         with patch.object(bot, "get_http_session", AsyncMock(return_value=session)):
             return await bot.query_llm([])
@@ -439,7 +520,7 @@ class StreamingQueryLlmTests(unittest.IsolatedAsyncioTestCase):
     async def test_deltas_are_joined_and_non_content_events_ignored(self):
         crlf = [line.replace(b"\n", b"\r\n") for line in sse(delta("Hel"))]
         lines = [b": keep-alive\n", b"event: message\n"] + sse(
-            {"choices": [{"index": 0, "delta": {"role": "assistant"}}]},
+            {"error": None, "choices": [{"index": 0, "delta": {"role": "assistant"}}]},
             {"choices": [{"index": 0, "delta": {"reasoning_content": "hmm"}}]},
         ) + crlf + sse(
             delta(None),
@@ -453,8 +534,14 @@ class StreamingQueryLlmTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.query(lines), "Hello")
         self.assertTrue(any("finish_reason=stop" in line for line in logs.output))
 
-    async def test_stream_without_done_marker_still_counts(self):
-        self.assertEqual(await self.query(sse(delta("answer"))), "answer")
+    async def test_stream_without_done_marker_still_counts_with_finish_reason(self):
+        lines = sse({"choices": [{"index": 0, "delta": {"content": "answer"}, "finish_reason": "stop"}]})
+        self.assertEqual(await self.query(lines), "answer")
+
+    async def test_truncated_stream_without_done_or_finish_reason_discards_partial_text(self):
+        for lines in (sse(delta("partial")), []):
+            with self.subTest(lines=lines):
+                self.assertEqual(await self.query(lines), bot.MSG_API_ERROR)
 
     async def test_reasoning_split_across_chunks_is_stripped_then_truncated(self):
         chunks = ["<thi", "nk>long plan", "</thi", "nk>one two", " three four"]
@@ -466,7 +553,7 @@ class StreamingQueryLlmTests(unittest.IsolatedAsyncioTestCase):
         cases = [
             sse(b"[DONE]"),
             sse({"choices": [{"index": 0, "delta": {"reasoning_content": "x"}, "finish_reason": "length"}]}),
-            sse(delta("<think>cut off by max_tokens")),
+            sse(delta("<think>cut off by max_tokens"), b"[DONE]"),
         ]
         for lines in cases:
             with self.subTest(lines=lines):
@@ -476,6 +563,8 @@ class StreamingQueryLlmTests(unittest.IsolatedAsyncioTestCase):
         cases = [
             sse(delta("partial")) + [b'error: {"code": 500, "message": "boom"}\n'],
             sse(delta("partial"), {"error": {"message": "boom"}}),
+            sse(delta("partial")) + [b"event: error\n", b'data: {"message": "boom"}\n', b"\n"],
+            sse(delta("partial")) + [b"event: error\n", b"\n"],
         ]
         for lines in cases:
             with self.subTest(lines=lines):
@@ -484,11 +573,20 @@ class StreamingQueryLlmTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("boom", result)
 
     async def test_malformed_chunks_report_an_unexpected_response(self):
-        for body in (b"{not json", b"\xff", b"5", b"[1]", b'{"choices": [null]}',
+        for body in (b"{not json", b"\xff", b"5", b'"error"', b"[1]", b'{"choices": [null]}',
                      b'{"choices": {"a": 1}}', b'{"choices": [{"delta": "x"}]}'):
             with self.subTest(body=body):
                 result = await self.query(sse(delta("partial"), body))
                 self.assertEqual(result, bot.MSG_API_UNEXPECTED)
+
+    async def test_stream_line_and_total_byte_limits_abort_runaway_streams(self):
+        long_line = b"data: " + b"x" * 100 + b"\n"
+        with patch.object(bot, "API_MAX_STREAM_LINE_BYTES", 50):
+            self.assertEqual(await self.query([long_line]), bot.MSG_API_UNEXPECTED)
+
+        repeated = sse(delta("a"), delta("b"), delta("c"), b"[DONE]")
+        with patch.object(bot, "API_MAX_STREAM_BYTES", 80):
+            self.assertEqual(await self.query(repeated), bot.MSG_API_ERROR)
 
     async def test_failures_mid_stream_discard_partial_text(self):
         cases = {
@@ -551,6 +649,11 @@ class StreamingIdleTimeoutTests(unittest.IsolatedAsyncioTestCase):
                 self.stall_at = stall_at
                 self.assertEqual(await bot.query_llm([]), bot.MSG_API_TIMEOUT)
 
+    async def test_real_stream_reader_enforces_line_limit(self):
+        # Exercises aiohttp's real StreamReader.readline(max_line_length=...) path.
+        with patch.object(bot, "API_MAX_STREAM_LINE_BYTES", 10):
+            self.assertEqual(await bot.query_llm([]), bot.MSG_API_UNEXPECTED)
+
 
 class MessageUtilityTests(unittest.TestCase):
     def setUp(self):
@@ -579,8 +682,13 @@ class MessageUtilityTests(unittest.TestCase):
             "plain answer": "plain answer",
             "<think>a\nb</think>\nanswer": "answer",
             "<think>a</think>one <think>b</think>two": "one two",
-            # The chat template opened the block, so only the close appears.
+            "<think>code `x`</think>answer": "answer",
+            # The chat template opened the block, so only the first close strips reasoning.
             "reasoning here\n</think>\n\nanswer": "answer",
+            "reasoning\n</think>\nUse </think> to close.": "Use </think> to close.",
+            "<think>plan</think>Use </think> to close.": "Use </think> to close.",
+            # Tags inside code spans or blocks are literal prose, not reasoning.
+            "Use `<think>` and `</think>` tags.": "Use `<think>` and `</think>` tags.",
             # Generation stopped mid-thought: nothing after <think> is an answer.
             "intro <think>unfinished": "intro",
             "<think>unfinished": "",
@@ -594,9 +702,11 @@ class MessageUtilityTests(unittest.TestCase):
             ("fits", 10, "fits"),
             ("one two three", 10, "one two…"),
             ("one\ntwo three", 10, "one\ntwo…"),
-            # No usable word boundary: hard cut.
+            # No usable word boundary: hard cut, without bisecting a <@id> mention.
             ("abcdefghijkl", 5, "abcd…"),
             ("a bcdefghijkl", 6, "a bcd…"),
+            ("hi <@1234567890>", 10, "hi…"),
+            ("<@123>abcdefghijklm", 12, "<@123>abcde…"),
             ("abc", 1, "…"),
         ]
         for text, limit, expected in cases:
@@ -613,10 +723,15 @@ class MessageUtilityTests(unittest.TestCase):
             ("Alice and @Bob should talk to Alice B.",
              "<@11> and <@13> should talk to <@12>.", [11, 13, 12]),
             ("Thanks Alice! Alice, hi", "Thanks <@11>! <@11>, hi", [11]),
-            # Code spans and blocks are left untouched.
+            # Code spans, closed blocks, and truncated unclosed blocks are untouched.
             ("see `Bob` and\n```\nBob()\n```", "see `Bob` and\n```\nBob()\n```", []),
-            # E-mail addresses and URL paths are not names.
-            ("alice@Alice http://x.com/Bob", "alice@Alice http://x.com/Bob", []),
+            ("hi Alice\n```python\nBob = 1", "hi <@11>\n```python\nBob = 1", [11]),
+            # E-mail addresses and URLs (including query params/subdomains) are not names.
+            (
+                "alice@Alice http://x.com/Bob https://sub.Alice.com?user=Bob#Alice",
+                "alice@Alice http://x.com/Bob https://sub.Alice.com?user=Bob#Alice",
+                [],
+            ),
             # Whole words only, case-sensitive; short and ambiguous names skipped.
             ("Bobby bob Al Sam", "Bobby bob Al Sam", []),
         ]
@@ -625,6 +740,12 @@ class MessageUtilityTests(unittest.TestCase):
                 self.assertEqual(bot.mention_participants(text, participants), (expected, ids))
         self.assertEqual(bot.mention_participants("Al", {14: "Al"}), ("Al", []))
         self.assertEqual(bot.mention_participants("x", {}), ("x", []))
+        # Respect Discord's allowed_mentions.users cap.
+        with patch.object(bot, "DISCORD_MAX_ALLOWED_MENTIONS", 2):
+            self.assertEqual(
+                bot.mention_participants("Alice Bob Alice B Alice", participants),
+                ("<@11> <@13> Alice B <@11>", [11, 13]),
+            )
 
     def test_get_trigger(self):
         bot_user = SimpleNamespace(id=1, name="Bot")
@@ -637,9 +758,9 @@ class MessageUtilityTests(unittest.TestCase):
 
         cases = [
             (FakeMessage("<@1> hi", alice, mentions=[bot_user], guild=guild), "mention"),
-            # A reply with the ping on also lists the bot in mentions.
+            # Replies to the bot are always "reply", even with the reply ping on.
             (FakeMessage("hi", alice, mentions=[bot_user], guild=guild,
-                         reference=reply_to(bot_user)), "mention"),
+                         reference=reply_to(bot_user)), "reply"),
             (FakeMessage("hi", alice, guild=guild, reference=reply_to(bot_user)), "reply"),
             (FakeMessage("hi", alice), "dm"),
             (FakeMessage("hi", alice, guild=guild), None),
@@ -805,15 +926,54 @@ class MembershipTests(unittest.IsolatedAsyncioTestCase):
             client = self.make_client({10: failing})
             self.assertFalse(await bot.is_allowed_guild_member(client, 2))
             self.assertNotIn(2, bot._membership_cache)
+        # An unavailable guild or no loaded guilds must also fail closed without caching.
+        unavailable = SimpleNamespace(unavailable=True, fetch_member=AsyncMock())
+        with patch.object(bot, "allowed_guilds", {10}):
+            self.assertFalse(await bot.is_allowed_guild_member(self.make_client({10: unavailable}), 2))
+            self.assertNotIn(2, bot._membership_cache)
+            self.assertFalse(await bot.is_allowed_guild_member(self.make_client({}), 2))
+            self.assertNotIn(2, bot._membership_cache)
         # A failure in one guild doesn't block membership found in another.
         with patch.object(bot, "allowed_guilds", {10, 11}):
             client = self.make_client({10: failing, 11: home})
             self.assertTrue(await bot.is_allowed_guild_member(client, 2))
 
+    async def test_concurrent_lookups_coalesce_and_cache_is_bounded(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_fetch(user_id):
+            started.set()
+            await release.wait()
+            return SimpleNamespace(id=user_id)
+
+        home = SimpleNamespace(fetch_member=AsyncMock(side_effect=slow_fetch))
+        client = self.make_client({10: home})
+        with patch.object(bot, "allowed_guilds", {10}):
+            first = asyncio.create_task(bot.is_allowed_guild_member(client, 2))
+            await asyncio.wait_for(started.wait(), 1)
+            second = asyncio.create_task(bot.is_allowed_guild_member(client, 2))
+            await asyncio.sleep(0)
+            release.set()
+            self.assertEqual(await asyncio.gather(first, second), [True, True])
+        home.fetch_member.assert_awaited_once_with(2)
+
+        # Cache evicts oldest entries once MEMBERSHIP_CACHE_MAX_SIZE is reached.
+        bot._membership_cache.clear()
+        fast_home = self.guild(members={10, 20, 30})
+        fast_client = self.make_client({10: fast_home})
+        with (
+            patch.object(bot, "allowed_guilds", {10}),
+            patch.object(bot, "MEMBERSHIP_CACHE_MAX_SIZE", 2),
+        ):
+            for uid in (10, 20, 30):
+                self.assertTrue(await bot.is_allowed_guild_member(fast_client, uid))
+        self.assertEqual(list(bot._membership_cache), [20, 30])
+
 
 class ClientEventTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         bot._last_request.clear()
+        bot._last_busy_reply.clear()
         bot._active_users.clear()
         bot._membership_cache.clear()
 
@@ -911,13 +1071,17 @@ class ClientEventTests(unittest.IsolatedAsyncioTestCase):
             # A pin notice references the pinned bot message but isn't a request.
             pin = FakeMessage("", author, guild=guild, reference=reply_ref, system=True)
             await client.on_message(pin)
-            # Text-less replies and DMs (e.g. an image) get no usage hint.
+            # Text-less replies (with or without reply ping) and DMs get no usage hint.
             empty_reply = FakeMessage("", author, guild=guild, reference=reply_ref)
             await client.on_message(empty_reply)
+            empty_ping_reply = FakeMessage(
+                "", author, mentions=[user], guild=guild, reference=reply_ref
+            )
+            await client.on_message(empty_ping_reply)
             empty_dm = FakeMessage("", author)
             await client.on_message(empty_dm)
             self.assertEqual(query.await_count, 2)
-            for message in (pin, empty_reply, empty_dm):
+            for message in (pin, empty_reply, empty_ping_reply, empty_dm):
                 message.reply.assert_not_awaited()
                 message.channel.send.assert_not_awaited()
 
@@ -1046,6 +1210,118 @@ class ClientEventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent.args, ("@everyone hello",))
         merged = client._connection.allowed_mentions.merge(sent.kwargs["allowed_mentions"])
         self.assertEqual(merged.to_dict(), {"parse": [], "users": []})
+
+    async def test_status_replies_do_not_rewrite_or_ping_participants(self):
+        user = SimpleNamespace(id=1, name="Bot")
+        author = SimpleNamespace(id=2, name="server")
+        message = FakeMessage("<@1> hello", author, mentions=[user])
+        client = self.make_client(user)
+        with (
+            patch.object(bot, "allowed_guilds", set()),
+            patch.object(bot, "USER_COOLDOWN_SECONDS", 0),
+            patch.object(bot, "MAX_CONTEXT_MESSAGES", 1),
+            patch.object(bot, "query_llm", AsyncMock(return_value=bot.MSG_API_ERROR)),
+        ):
+            await client.on_message(message)
+        sent = message.channel.send.await_args
+        self.assertEqual(sent.args, (bot.MSG_API_ERROR,))
+        merged = client._connection.allowed_mentions.merge(sent.kwargs["allowed_mentions"])
+        self.assertEqual(merged.to_dict(), {"parse": []})
+
+    async def test_typing_and_send_http_errors_degrade_cleanly(self):
+        user = SimpleNamespace(id=1, name="Bot")
+        author = SimpleNamespace(id=2, name="Alice")
+        client = self.make_client(user)
+
+        # A typing failure must not abort generation or delivery.
+        typing_channel = FakeChannel(typing_error=discord.Forbidden(RawResponse(), "no typing"))
+        msg_typing = FakeMessage("<@1> hello", author, mentions=[user], channel=typing_channel)
+        with (
+            patch.object(bot, "allowed_guilds", set()),
+            patch.object(bot, "USER_COOLDOWN_SECONDS", 0),
+            patch.object(bot, "MAX_CONTEXT_MESSAGES", 1),
+            patch.object(bot, "query_llm", AsyncMock(return_value="answer")),
+        ):
+            await client.on_message(msg_typing)
+        typing_channel.send.assert_awaited_once()
+        self.assertEqual(bot._active_users, set())
+
+        # A send failure logs cleanly, stops remaining chunks, and releases capacity.
+        send_channel = FakeChannel()
+        send_channel.send.side_effect = discord.Forbidden(RawResponse(), "no send")
+        msg_send = FakeMessage("<@1> hello", author, mentions=[user], channel=send_channel)
+        with (
+            patch.object(bot, "allowed_guilds", set()),
+            patch.object(bot, "USER_COOLDOWN_SECONDS", 0),
+            patch.object(bot, "MAX_CONTEXT_MESSAGES", 1),
+            patch.object(bot, "query_llm", AsyncMock(return_value="x" * 2005)),
+        ):
+            await client.on_message(msg_send)
+        send_channel.send.assert_awaited_once()
+        self.assertEqual(bot._active_users, set())
+
+    async def test_mention_expansion_retruncates_to_max_response_chars(self):
+        user = SimpleNamespace(id=1, name="Bot")
+        author = SimpleNamespace(id=222222222222222222, name="Bob")
+        other = SimpleNamespace(id=333333333333333333, name="Cal")
+        message = FakeMessage("<@1> hi", author, mentions=[user, other])
+        client = self.make_client(user)
+        with (
+            patch.object(bot, "allowed_guilds", set()),
+            patch.object(bot, "USER_COOLDOWN_SECONDS", 0),
+            patch.object(bot, "MAX_CONTEXT_MESSAGES", 1),
+            patch.object(bot, "MAX_RESPONSE_CHARS", 28),
+            patch.object(bot, "query_llm", AsyncMock(return_value="Hi Bob and Cal")),
+        ):
+            await client.on_message(message)
+        sent = message.channel.send.await_args
+        self.assertLessEqual(len(sent.args[0]), 28)
+        self.assertIn("<@222222222222222222>", sent.args[0])
+        self.assertNotIn("<@333333333333333333>", sent.args[0])
+        merged = client._connection.allowed_mentions.merge(sent.kwargs["allowed_mentions"])
+        self.assertEqual(merged.to_dict(), {"parse": [], "users": [222222222222222222]})
+
+    async def test_busy_replies_are_throttled_per_user(self):
+        user = SimpleNamespace(id=1, name="Bot")
+        client = self.make_client(user)
+        bot._active_users.add(99)
+        try:
+            with (
+                patch.object(bot, "allowed_guilds", set()),
+                patch.object(bot, "MAX_CONCURRENT_REQUESTS", 1),
+                patch.object(bot.time, "monotonic", return_value=100.0) as clock,
+            ):
+                first = FakeMessage("<@1> one", SimpleNamespace(id=2), mentions=[user])
+                second = FakeMessage("<@1> two", SimpleNamespace(id=2), mentions=[user])
+                later = FakeMessage("<@1> three", SimpleNamespace(id=2), mentions=[user])
+                await client.on_message(first)
+                await client.on_message(second)
+                clock.return_value = 100.0 + bot.BUSY_REPLY_COOLDOWN_SECONDS
+                await client.on_message(later)
+            first.reply.assert_awaited_once_with(bot.MSG_BUSY)
+            second.reply.assert_not_awaited()
+            later.reply.assert_awaited_once_with(bot.MSG_BUSY)
+        finally:
+            bot._active_users.clear()
+
+    async def test_client_closed_during_generation_drops_reply_cleanly(self):
+        user = SimpleNamespace(id=1, name="Bot")
+        client = self.make_client(user)
+        message = FakeMessage("<@1> hi", SimpleNamespace(id=2, name="Alice"), mentions=[user])
+
+        async def close_mid_query(messages):
+            await client.close()
+            return "late answer"
+
+        with (
+            patch.object(bot, "allowed_guilds", set()),
+            patch.object(bot, "USER_COOLDOWN_SECONDS", 0),
+            patch.object(bot, "MAX_CONTEXT_MESSAGES", 1),
+            patch.object(bot, "query_llm", AsyncMock(side_effect=close_mid_query)),
+        ):
+            await client.on_message(message)
+        message.channel.send.assert_not_awaited()
+        self.assertEqual(bot._active_users, set())
 
     async def test_global_limit_rejects_without_queue_or_cooldown_across_clients(self):
         user = SimpleNamespace(id=1, name="Bot")
@@ -1191,15 +1467,23 @@ class SupervisionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         bot._http_session = None
 
+    def make_loop(self, *, add_signal_handler=None, time=None):
+        return SimpleNamespace(
+            add_signal_handler=add_signal_handler or Mock(),
+            remove_signal_handler=Mock(),
+            time=time or Mock(return_value=0.0),
+        )
+
     async def test_clean_exit_and_signal_handler_closes_running_client(self):
         callbacks = []
-        fake_loop = SimpleNamespace(
-            add_signal_handler=Mock(side_effect=lambda sig, callback: callbacks.append(callback)),
-            time=Mock(return_value=0.0),
+        fake_loop = self.make_loop(
+            add_signal_handler=Mock(side_effect=lambda sig, callback: callbacks.append(callback))
         )
         client = FakeSupervisedClient()
 
         async def start_and_signal():
+            # Repeated signals reuse the single tracked close task.
+            callbacks[0]()
             callbacks[0]()
             await asyncio.sleep(0)
 
@@ -1209,7 +1493,8 @@ class SupervisionTests(unittest.IsolatedAsyncioTestCase):
             patch.object(bot, "create_bot", return_value=client),
             patch.object(bot, "_close_http_session", AsyncMock()) as close_http,
         ):
-            await bot.run_supervised()
+            exit_code = await bot.run_supervised()
+        self.assertEqual(exit_code, 0)
         self.assertTrue(client.closed)
         self.assertGreaterEqual(client.close_calls, 1)
         close_http.assert_awaited_once()
@@ -1217,53 +1502,49 @@ class SupervisionTests(unittest.IsolatedAsyncioTestCase):
             {call.args[0] for call in fake_loop.add_signal_handler.call_args_list},
             {signal.SIGINT, signal.SIGTERM},
         )
+        self.assertEqual(
+            {call.args[0] for call in fake_loop.remove_signal_handler.call_args_list},
+            {signal.SIGINT, signal.SIGTERM},
+        )
 
     async def test_signal_before_client_creation_skips_loop(self):
-        fake_loop = SimpleNamespace(
-            add_signal_handler=Mock(side_effect=lambda sig, callback: callback()),
-            time=Mock(return_value=0.0),
+        fake_loop = self.make_loop(
+            add_signal_handler=Mock(side_effect=lambda sig, callback: callback())
         )
         with (
             patch.object(bot.asyncio, "get_running_loop", return_value=fake_loop),
             patch.object(bot, "create_bot") as create,
             patch.object(bot, "_close_http_session", AsyncMock()),
         ):
-            await bot.run_supervised()
+            self.assertEqual(await bot.run_supervised(), 0)
         create.assert_not_called()
 
     async def test_unsupported_signal_handlers_and_fatal_startup(self):
-        fake_loop = SimpleNamespace(
-            add_signal_handler=Mock(side_effect=NotImplementedError),
-            time=Mock(return_value=0.0),
-        )
+        fake_loop = self.make_loop(add_signal_handler=Mock(side_effect=NotImplementedError))
         client = FakeSupervisedClient(discord.LoginFailure("bad token"))
         with (
             patch.object(bot.asyncio, "get_running_loop", return_value=fake_loop),
             patch.object(bot, "create_bot", return_value=client),
             patch.object(bot, "_close_http_session", AsyncMock()),
         ):
-            await bot.run_supervised()
+            exit_code = await bot.run_supervised()
+        self.assertEqual(exit_code, 1)
         self.assertTrue(client.closed)
+        fake_loop.remove_signal_handler.assert_not_called()
 
     async def test_cancellation_closes_client_in_finally(self):
-        fake_loop = SimpleNamespace(
-            add_signal_handler=Mock(),
-            time=Mock(return_value=0.0),
-        )
+        fake_loop = self.make_loop()
         client = FakeSupervisedClient(asyncio.CancelledError(), close_on_exit=False)
         with (
             patch.object(bot.asyncio, "get_running_loop", return_value=fake_loop),
             patch.object(bot, "create_bot", return_value=client),
             patch.object(bot, "_close_http_session", AsyncMock()),
         ):
-            await bot.run_supervised()
+            self.assertEqual(await bot.run_supervised(), 0)
         self.assertEqual(client.close_calls, 1)
 
     async def test_exception_retries_after_timeout_and_resets_stable_backoff(self):
-        fake_loop = SimpleNamespace(
-            add_signal_handler=Mock(),
-            time=Mock(side_effect=[0.0, 61.0, 62.0]),
-        )
+        fake_loop = self.make_loop(time=Mock(side_effect=[0.0, 61.0, 62.0]))
         failed = FakeSupervisedClient(RuntimeError("gateway down"))
         clean = FakeSupervisedClient()
         async def timeout(awaitable, *, timeout):
@@ -1281,10 +1562,7 @@ class SupervisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(clean.started)
 
     async def test_exception_retries_when_wait_completes(self):
-        fake_loop = SimpleNamespace(
-            add_signal_handler=Mock(),
-            time=Mock(side_effect=[0.0, 1.0, 2.0]),
-        )
+        fake_loop = self.make_loop(time=Mock(side_effect=[0.0, 1.0, 2.0]))
         failed = FakeSupervisedClient(RuntimeError("gateway down"))
         clean = FakeSupervisedClient()
         async def finish_wait(awaitable, *, timeout):
@@ -1302,10 +1580,7 @@ class SupervisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(clean.started)
 
     async def test_requested_gateway_recycle_starts_a_fresh_client(self):
-        fake_loop = SimpleNamespace(
-            add_signal_handler=Mock(),
-            time=Mock(side_effect=[0.0, 61.0, 62.0]),
-        )
+        fake_loop = self.make_loop(time=Mock(side_effect=[0.0, 61.0, 62.0]))
         recycled = FakeSupervisedClient()
         clean = FakeSupervisedClient()
         clients = iter((recycled, clean))
@@ -1333,9 +1608,8 @@ class SupervisionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exception_after_signal_does_not_restart(self):
         callbacks = []
-        fake_loop = SimpleNamespace(
-            add_signal_handler=Mock(side_effect=lambda sig, callback: callbacks.append(callback)),
-            time=Mock(return_value=0.0),
+        fake_loop = self.make_loop(
+            add_signal_handler=Mock(side_effect=lambda sig, callback: callbacks.append(callback))
         )
 
         def signal_then_fail():

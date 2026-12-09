@@ -7,7 +7,9 @@ import signal
 import sys
 import time
 import traceback
+import weakref
 from collections import deque
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import aiohttp
 import discord
@@ -27,6 +29,7 @@ logging.getLogger("discord.http").setLevel(logging.WARNING)
 
 
 DISCORD_MESSAGE_LIMIT = 2000
+DISCORD_MAX_ALLOWED_MENTIONS = 100
 
 
 def _int_env(name: str, default: int) -> int:
@@ -81,6 +84,12 @@ MAX_CONCURRENT_REQUESTS = max(1, _int_env("MAX_CONCURRENT_REQUESTS", 1))
 # keep-alives) for this long. A slow model that keeps producing tokens, even
 # reasoning tokens, can generate for as long as it needs.
 API_IDLE_TIMEOUT_SECONDS = 120
+# Maximum bytes read for non-200 error body logging.
+API_ERROR_BODY_LIMIT = 500
+# Generous safety caps on LLM responses so a runaway repetition loop or an
+# unterminated SSE line cannot exhaust memory or hold a concurrency slot forever.
+API_MAX_STREAM_LINE_BYTES = 256 * 1024
+API_MAX_STREAM_BYTES = 16 * 1024 * 1024
 # A normal gateway interruption resumes once. If one Discord session rapidly
 # disconnects over and over, abandon it so the supervisor can IDENTIFY a fresh
 # session (often on a different gateway host) instead of resuming forever.
@@ -98,7 +107,10 @@ MSG_API_TIMEOUT = "⚠️ The LLM server took too long to respond."
 MSG_API_FAILED = "⚠️ An unexpected error occurred while contacting the LLM server."
 MSG_EMPTY_PROMPT = "You mentioned me but didn't ask anything! Try: `@BotName your question here`"
 MSG_BUSY = "🕒 I'm busy right now. Please try again shortly."
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+_THINK_RE = re.compile(
+    r"(```.*?```|`[^`\n]*`)|(<think>.*?</think>)|(<think>)|(</think>)",
+    re.DOTALL,
+)
 BOT_STATUS_MESSAGES = frozenset({
     MSG_API_ERROR,
     MSG_API_UNEXPECTED,
@@ -144,11 +156,17 @@ log.info("---------------------")
 # Per-user cooldown tracking. Kept at module scope so it survives the
 # reconnect loop's fresh-client construction below.
 _last_request: dict[int, float] = {}
+# Separate throttle for MSG_BUSY replies so repeated mentions while busy cannot
+# flood channels without consuming the user's LLM cooldown.
+_last_busy_reply: dict[int, float] = {}
+BUSY_REPLY_COOLDOWN_SECONDS = 5.0
 # Shared across fresh Discord clients so reconnects cannot bypass the limit.
 _active_users: set[int] = set()
 # user_id -> (expires_at, is_member) for DM access when an allow-list is set.
 _membership_cache: dict[int, tuple[float, bool]] = {}
+_membership_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 MEMBERSHIP_CACHE_SECONDS = 300.0
+MEMBERSHIP_CACHE_MAX_SIZE = 1000
 
 # Persistent aiohttp session — reused across all requests.
 # Creating a new ClientSession per request (the old code) spins up a new
@@ -180,24 +198,39 @@ def strip_reasoning(text: str) -> str:
 
     Reasoning models (DeepSeek-R1, Qwen3, QwQ, …) served without a separate
     reasoning channel put their chain of thought in ``content``. Three shapes
-    occur: complete ``<think>…</think>`` blocks; a bare ``</think>`` when the
-    chat template already opened the block in the prompt; and an unclosed
-    ``<think>`` when generation hit ``max_tokens`` mid-thought. In the last
-    case nothing after it is an answer, so everything from it onward goes.
+    occur: complete ``<think>…</think>`` blocks; a bare leading ``</think>``
+    when the chat template already opened the block in the prompt; and an
+    unclosed ``<think>`` when generation hit ``max_tokens`` mid-thought. Tags
+    inside code spans/blocks, and literal ``</think>`` tags appearing after a
+    reasoning block has already closed, are preserved.
     """
-    text = _THINK_BLOCK_RE.sub("", text)
-    _, closed, after = text.rpartition("</think>")
-    if closed:
-        text = after
-    text = text.split("<think>", 1)[0]
-    return text.strip()
+    out: list[str] = []
+    pos = 0
+    saw_think = False
+    for match in _THINK_RE.finditer(text):
+        out.append(text[pos : match.start()])
+        pos = match.end()
+        if match.group(1):
+            out.append(match.group(1))
+        elif match.group(2):
+            saw_think = True
+        elif match.group(3):
+            pos = len(text)
+            break
+        elif not saw_think:
+            out.clear()
+            saw_think = True
+        else:
+            out.append(match.group(4))
+    out.append(text[pos:])
+    return "".join(out).strip()
 
 
 def truncate_response(text: str, limit: int) -> str:
     """Shorten ``text`` to at most ``limit`` characters, ending with an ellipsis.
 
     Cuts at the last whitespace when that keeps at least half the text, so
-    words aren't split mid-way.
+    words aren't split mid-way. Avoids splitting inside a ``<@id>`` mention.
     """
     if len(text) <= limit:
         return text
@@ -205,6 +238,8 @@ def truncate_response(text: str, limit: int) -> str:
     boundary = max(cut.rfind(" "), cut.rfind("\n"))
     if boundary >= len(cut) // 2:
         cut = cut[:boundary]
+    elif (mention_start := cut.rfind("<@")) != -1 and ">" not in cut[mention_start:]:
+        cut = cut[:mention_start]
     return cut.rstrip() + "…"
 
 
@@ -220,6 +255,22 @@ class _LLMResponseError(Exception):
         self.status_message = status_message
 
 
+async def _read_bounded(content: aiohttp.StreamReader, limit: int) -> tuple[bytes, bool]:
+    """Read at most ``limit`` bytes from ``content``; return ``(data, truncated)``."""
+    chunks: list[bytes] = []
+    remaining = limit + 1
+    while remaining > 0:
+        chunk = await content.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > limit:
+        return data[:limit], True
+    return data, False
+
+
 async def _read_event_stream(resp: aiohttp.ClientResponse) -> tuple[str, str | None]:
     """Collect a streamed chat completion's text and final ``finish_reason``.
 
@@ -230,21 +281,53 @@ async def _read_event_stream(resp: aiohttp.ClientResponse) -> tuple[str, str | N
     """
     parts: list[str] = []
     finish_reason = None
-    async for raw_line in resp.content:
+    saw_done = False
+    event_type: bytes | None = None
+    total_bytes = 0
+
+    while True:
+        try:
+            raw_line = await resp.content.readline(max_line_length=API_MAX_STREAM_LINE_BYTES)
+        except aiohttp.http_exceptions.LineTooLong:
+            log.error("API stream line exceeded %d bytes.", API_MAX_STREAM_LINE_BYTES)
+            raise _LLMResponseError(MSG_API_UNEXPECTED) from None
+        if not raw_line:
+            break
+        total_bytes += len(raw_line)
+        if total_bytes > API_MAX_STREAM_BYTES:
+            log.error("API stream exceeded %d bytes; aborting response.", API_MAX_STREAM_BYTES)
+            raise _LLMResponseError(MSG_API_ERROR)
+
         line = raw_line.strip()
+        if not line:
+            if event_type == b"error":
+                log.error("API stream error event received without data.")
+                raise _LLMResponseError(MSG_API_ERROR)
+            event_type = None
+            continue
+        if line.startswith(b"event:"):
+            event_type = line[6:].strip()
+            continue
         if line.startswith(b"error:"):
             # llama.cpp reports failures after streaming starts as an
             # ``error`` event; OpenAI-style servers use an "error" data chunk.
             log.error("API stream error: %s", line[:500].decode(errors="replace"))
             raise _LLMResponseError(MSG_API_ERROR)
         if not line.startswith(b"data:"):
-            continue  # Blank separators, ": keep-alive" comments, event/id fields.
+            continue  # ": keep-alive" comments, id/retry fields.
+
         data = line[5:].strip()
+        if event_type == b"error":
+            log.error("API stream error: %s", data[:500].decode(errors="replace"))
+            raise _LLMResponseError(MSG_API_ERROR)
         if data == b"[DONE]":
+            saw_done = True
             break
         try:
             chunk = json.loads(data)
-            if "error" in chunk:
+            if not isinstance(chunk, dict):
+                raise TypeError("SSE chunk is not a JSON object")
+            if chunk.get("error") is not None:
                 log.error("API stream error: %r", chunk["error"])
                 raise _LLMResponseError(MSG_API_ERROR)
             choices = chunk.get("choices")
@@ -258,6 +341,14 @@ async def _read_event_stream(resp: aiohttp.ClientResponse) -> tuple[str, str | N
             raise _LLMResponseError(MSG_API_UNEXPECTED) from None
         if isinstance(content, str):
             parts.append(content)
+
+    if not saw_done and finish_reason is None:
+        log.error(
+            "API stream ended prematurely without [DONE] or finish_reason (%d bytes read).",
+            total_bytes,
+        )
+        raise _LLMResponseError(MSG_API_ERROR)
+
     return "".join(parts), finish_reason
 
 
@@ -295,14 +386,22 @@ async def query_llm(messages: list[dict]) -> str:
         async with session.post(url, json=payload) as resp:
             log.info("API response status: %d", resp.status)
             if resp.status != 200:
-                error_text = await resp.text()
-                log.error("API error body: %s", error_text[:500])
+                raw_error, _ = await _read_bounded(resp.content, API_ERROR_BODY_LIMIT)
+                log.error("API error body: %s", raw_error.decode(errors="replace"))
                 return MSG_API_ERROR
             if resp.content_type == "text/event-stream":
                 reply, finish_reason = await _read_event_stream(resp)
             else:
                 # A server that ignores "stream" sends one ordinary JSON body.
-                data = await resp.json(content_type=None)
+                raw_body, oversized = await _read_bounded(resp.content, API_MAX_STREAM_BYTES)
+                if oversized:
+                    log.error("API response exceeded %d bytes.", API_MAX_STREAM_BYTES)
+                    raise _LLMResponseError(MSG_API_ERROR)
+                try:
+                    data = json.loads(raw_body)
+                except (ValueError, UnicodeDecodeError):
+                    log.error("Unexpected non-JSON API response: %r", raw_body[:500])
+                    raise _LLMResponseError(MSG_API_UNEXPECTED) from None
                 reply, finish_reason = _read_json_completion(data)
         elapsed = time.monotonic() - started
         if not isinstance(reply, str) or not reply.strip():
@@ -348,19 +447,19 @@ async def query_llm(messages: list[dict]) -> str:
 def get_trigger(message: discord.Message, bot_user: discord.ClientUser) -> str | None:
     """Return why a message should get a response, or ``None`` to ignore it.
 
-    ``"mention"`` for an explicit @mention (including a reply with the ping on),
-    ``"reply"`` for a reply to one of the bot's messages with the ping off, and
-    ``"dm"`` for any direct message. With a guild allow-list, DMs are later
-    limited to members of an allowed guild.
+    ``"reply"`` for a reply to one of the bot's messages (with or without the
+    reply ping), ``"mention"`` for an explicit @mention elsewhere, and ``"dm"``
+    for any direct message. With a guild allow-list, DMs are later limited to
+    members of an allowed guild.
     """
-    if bot_user in message.mentions:
-        return "mention"
     reference = message.reference
     # ``resolved`` is the replied-to Message, a DeletedReferencedMessage (no
     # author), or None if Discord didn't include it.
     replied_to = getattr(reference.resolved, "author", None) if reference else None
     if replied_to is not None and replied_to.id == bot_user.id:
         return "reply"
+    if bot_user in message.mentions:
+        return "mention"
     if message.guild is None:
         return "dm"
     return None
@@ -444,40 +543,72 @@ def record_user_request(user_id: int, now: float) -> float | None:
     return None
 
 
+def _should_send_busy_reply(user_id: int, now: float) -> bool:
+    """Return True if a busy reply should be sent to ``user_id``, throttling bursts."""
+    cutoff = now - BUSY_REPLY_COOLDOWN_SECONDS
+    for uid in [uid for uid, last_seen in _last_busy_reply.items() if last_seen <= cutoff]:
+        del _last_busy_reply[uid]
+    if user_id in _last_busy_reply:
+        return False
+    _last_busy_reply[user_id] = now
+    return True
+
+
+def _cache_membership(user_id: int, expires_at: float, is_member: bool) -> None:
+    if len(_membership_cache) >= MEMBERSHIP_CACHE_MAX_SIZE:
+        del _membership_cache[next(iter(_membership_cache))]
+    _membership_cache[user_id] = (expires_at, is_member)
+
+
 async def is_allowed_guild_member(client: discord.Client, user_id: int) -> bool:
     """Return whether a user belongs to any allowed guild, for DM access.
 
     Uses one REST lookup per allowed guild (no privileged Members intent
-    needed). Results are cached so a burst of DMs doesn't hit Discord's rate
-    limits; lookups that failed for reasons other than "not a member" are not
-    cached, and fail closed.
+    needed). Concurrent checks for the same user are coalesced and results are
+    cached so a burst of DMs doesn't hit Discord's rate limits; lookups that
+    failed (or saw an unavailable/uncached guild set) are not cached and fail
+    closed.
     """
-    now = time.monotonic()
-    for uid in [uid for uid, (expires, _) in _membership_cache.items() if expires <= now]:
-        del _membership_cache[uid]
-    cached = _membership_cache.get(user_id)
-    if cached is not None:
-        return cached[1]
+    lock = _membership_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _membership_locks[user_id] = lock
 
-    lookup_failed = False
-    for guild_id in allowed_guilds:
-        guild = client.get_guild(guild_id)
-        if guild is None:
-            continue  # the bot isn't in this guild
-        try:
-            await guild.fetch_member(user_id)
-        except discord.NotFound:
-            continue
-        except discord.HTTPException as e:
-            log.warning("Could not check membership of user %s in guild %s: %s", user_id, guild_id, e)
-            lookup_failed = True
-            continue
-        _membership_cache[user_id] = (now + MEMBERSHIP_CACHE_SECONDS, True)
-        return True
+    async with lock:
+        now = time.monotonic()
+        for uid in [uid for uid, (expires, _) in _membership_cache.items() if expires <= now]:
+            del _membership_cache[uid]
+        cached = _membership_cache.get(user_id)
+        if cached is not None:
+            return cached[1]
 
-    if not lookup_failed:
-        _membership_cache[user_id] = (now + MEMBERSHIP_CACHE_SECONDS, False)
-    return False
+        lookup_failed = False
+        checked_any_guild = False
+        for guild_id in allowed_guilds:
+            guild = client.get_guild(guild_id)
+            if guild is None:
+                continue  # the bot isn't in this guild (or hasn't loaded it yet)
+            if getattr(guild, "unavailable", False):
+                lookup_failed = True
+                continue
+            checked_any_guild = True
+            try:
+                await guild.fetch_member(user_id)
+            except discord.NotFound:
+                continue
+            except discord.HTTPException as e:
+                log.warning(
+                    "Could not check membership of user %s in guild %s: %s",
+                    user_id, guild_id, e,
+                )
+                lookup_failed = True
+                continue
+            _cache_membership(user_id, time.monotonic() + MEMBERSHIP_CACHE_SECONDS, True)
+            return True
+
+        if checked_any_guild and not lookup_failed:
+            _cache_membership(user_id, time.monotonic() + MEMBERSHIP_CACHE_SECONDS, False)
+        return False
 
 
 async def build_context_messages(
@@ -568,10 +699,14 @@ def mention_participants(text: str, participants: dict[int, str]) -> tuple[str, 
         return text, []
 
     # Longest names first, so "Alice B" wins over "Alice". Group 1 matches code
-    # so it can be skipped; the lookbehind keeps e-mail addresses and URL
-    # paths ("x@Alice", "/Alice") intact.
+    # spans, fenced code blocks (including an unclosed block cut off by
+    # truncation), and URLs so they are skipped; the lookbehind keeps e-mail
+    # addresses and paths ("x@Alice", "/Alice") intact.
     alternation = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
-    pattern = re.compile(rf"(```.*?```|`[^`\n]*`)|(?<![\w/@])@?({alternation})(?!\w)", re.DOTALL)
+    pattern = re.compile(
+        rf"(```.*?```|```.*|`[^`\n]*`|https?://\S+)|(?<![\w/@])@?({alternation})(?!\w)",
+        re.DOTALL,
+    )
     mentioned: list[int] = []
 
     def replace(match: re.Match) -> str:
@@ -579,10 +714,23 @@ def mention_participants(text: str, participants: dict[int, str]) -> tuple[str, 
             return match.group(1)
         user_id = names[match.group(2)]
         if user_id not in mentioned:
+            if len(mentioned) >= DISCORD_MAX_ALLOWED_MENTIONS:
+                return match.group(0)
             mentioned.append(user_id)
         return f"<@{user_id}>"
 
     return pattern.sub(replace, text), mentioned
+
+
+@asynccontextmanager
+async def _typing(channel):
+    """Show Discord's typing indicator, degrading cleanly if it fails."""
+    async with AsyncExitStack() as stack:
+        try:
+            await stack.enter_async_context(channel.typing())
+        except discord.HTTPException as e:
+            log.warning("Could not start typing indicator in channel %s: %s", channel.id, e)
+        yield
 
 
 def create_bot(recycle_requested: asyncio.Event | None = None) -> discord.Client:
@@ -708,10 +856,11 @@ def create_bot(recycle_requested: asyncio.Event | None = None) -> discord.Client
             return
 
         if user_id in _active_users or len(_active_users) >= MAX_CONCURRENT_REQUESTS:
-            try:
-                await message.reply(MSG_BUSY)
-            except discord.HTTPException:
-                log.warning("Could not send busy reply in channel %s", message.channel.id)
+            if _should_send_busy_reply(user_id, time.monotonic()):
+                try:
+                    await message.reply(MSG_BUSY)
+                except discord.HTTPException:
+                    log.warning("Could not send busy reply in channel %s", message.channel.id)
             return
 
         # Busy rejections do not consume cooldown. There is no await between
@@ -734,23 +883,43 @@ def create_bot(recycle_requested: asyncio.Event | None = None) -> discord.Client
             )
             log.info("Prompt: %s  (context: %d message(s))", prompt[:120], len(messages))
 
-            async with message.channel.typing():
+            async with _typing(message.channel):
                 response = await query_llm(messages)
+
+            if client.is_closed():
+                log.warning(
+                    "Discord client closed during generation; dropping reply for channel %s",
+                    message.channel.id,
+                )
+                return
 
             # message.reply() would fail if the user deleted their message
             # during generation, losing the response. This reference degrades
             # to a plain channel message instead.
             reference = message.to_reference(fail_if_not_exists=False)
-            response, mentioned = mention_participants(response, participants)
-            # Ping only the participants named in this reply. Merged with the
-            # client-wide AllowedMentions.none(), so @everyone, roles, and the
-            # reply-author ping stay suppressed.
-            allowed = discord.AllowedMentions(users=[discord.Object(id=uid) for uid in mentioned])
-            for i, chunk in enumerate(split_discord_message(response)):
-                if i == 0:
-                    await message.channel.send(chunk, reference=reference, allowed_mentions=allowed)
-                else:
-                    await message.channel.send(chunk, allowed_mentions=allowed)
+            if response in BOT_STATUS_MESSAGES:
+                allowed = discord.AllowedMentions.none()
+            else:
+                response, mentioned = mention_participants(response, participants)
+                if mentioned and len(response) > MAX_RESPONSE_CHARS:
+                    response = truncate_response(response, MAX_RESPONSE_CHARS)
+                    mentioned = [uid for uid in mentioned if f"<@{uid}>" in response]
+                # Ping only the participants named in this reply. Merged with the
+                # client-wide AllowedMentions.none(), so @everyone, roles, and the
+                # reply-author ping stay suppressed.
+                allowed = discord.AllowedMentions(
+                    users=[discord.Object(id=uid) for uid in mentioned]
+                )
+            try:
+                for i, chunk in enumerate(split_discord_message(response)):
+                    if i == 0:
+                        await message.channel.send(
+                            chunk, reference=reference, allowed_mentions=allowed
+                        )
+                    else:
+                        await message.channel.send(chunk, allowed_mentions=allowed)
+            except discord.HTTPException as e:
+                log.warning("Could not send response in channel %s: %s", message.channel.id, e)
         finally:
             # Includes API/Discord failures and task cancellation.
             _active_users.remove(user_id)
@@ -765,7 +934,7 @@ async def _close_http_session() -> None:
         log.info("HTTP session closed.")
 
 
-async def run_supervised() -> None:
+async def run_supervised() -> int:
     """Run the bot, restarting it automatically if the connection is lost.
 
     discord.py already reconnects internally on transient gateway hiccups
@@ -780,7 +949,8 @@ async def run_supervised() -> None:
     close behaviour.
 
     Genuine misconfiguration (bad token, missing privileged intents) is
-    treated as fatal — retrying those would just spin forever.
+    treated as fatal — retrying those would just spin forever — and returns
+    exit status ``1``.
 
     SIGINT/SIGTERM close the running client immediately so shutdown
     completes well inside a container's stop grace period.
@@ -789,6 +959,7 @@ async def run_supervised() -> None:
     MAX_DELAY = 300.0     # …capped at 5 minutes
     STABLE_AFTER = 60.0   # a connection lasting this long resets the backoff
     delay = BASE_DELAY
+    exit_code = 0
 
     # Flip a flag on SIGINT/SIGTERM so Ctrl-C / `docker stop` shut us down
     # cleanly instead of fighting the restart loop.
@@ -796,6 +967,7 @@ async def run_supervised() -> None:
     loop = asyncio.get_running_loop()
 
     bot: discord.Client | None = None
+    close_task: asyncio.Task | None = None
 
     def _handle_stop() -> None:
         # Setting the flag alone is not enough: it is only re-checked after
@@ -803,16 +975,20 @@ async def run_supervised() -> None:
         # close the client — that unwinds its connect loop and brings
         # start() back, so we shut down within a fraction of a second
         # instead of waiting for SIGKILL. Re-signalling is harmless: close()
-        # is idempotent and is_closed() becomes true as soon as it starts.
+        # is idempotent and we retain the task handle for clean await.
+        nonlocal close_task
         stop.set()
-        if bot is not None and not bot.is_closed():
-            asyncio.ensure_future(bot.close())
+        if bot is not None and not bot.is_closed() and close_task is None:
+            close_task = asyncio.create_task(bot.close())
 
+    installed_signals: list[signal.Signals] = []
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, _handle_stop)
         except NotImplementedError:
             pass  # add_signal_handler isn't available on some platforms (Windows)
+        else:
+            installed_signals.append(sig)
 
     try:
         while not stop.is_set():
@@ -824,6 +1000,7 @@ async def run_supervised() -> None:
                     await bot.start(DISCORD_TOKEN)
             except (discord.LoginFailure, discord.PrivilegedIntentsRequired) as e:
                 log.fatal("Fatal startup error (not retrying): %s", e)
+                exit_code = 1
                 break
             except asyncio.CancelledError:
                 break
@@ -851,16 +1028,24 @@ async def run_supervised() -> None:
                 pass
             delay = min(delay * 2, MAX_DELAY)
     finally:
+        for sig in installed_signals:
+            loop.remove_signal_handler(sig)
+        if close_task is not None:
+            await close_task
         if bot is not None and not bot.is_closed():
             await bot.close()
         await _close_http_session()
         log.info("Shutdown complete.")
+    return exit_code
 
 
 # ── Entry point ──────────────────────────────────────────────
 if __name__ == "__main__":
     log.info("Starting bot...")
     try:
-        asyncio.run(run_supervised())
+        exit_code = asyncio.run(run_supervised())
     except KeyboardInterrupt:
         log.info("Interrupted — exiting.")
+    else:
+        if exit_code:
+            sys.exit(exit_code)
