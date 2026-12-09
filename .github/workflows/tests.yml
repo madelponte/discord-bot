@@ -8,8 +8,11 @@ on:
   workflow_dispatch:
   workflow_call:
 
+# Include a literal suffix so calling this workflow via `workflow_call` doesn't
+# reuse the caller's `${{ github.workflow }}-${{ github.ref }}` group (which
+# causes a concurrency deadlock) or collide with standalone `Test` runs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-test-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
