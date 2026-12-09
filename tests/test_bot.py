@@ -205,9 +205,44 @@ class EnvironmentTests(unittest.TestCase):
         with patch.dict(os.environ, {"SETTING": "bad"}, clear=False), self.assertRaises(SystemExit):
             bot._int_env("SETTING", 7)
 
+    def test_optional_float_env_and_redact_url(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(bot._optional_float_env("TEMPERATURE", 0.7), 0.7)
+        with patch.dict(os.environ, {"TEMPERATURE": "   "}, clear=True):
+            self.assertIsNone(bot._optional_float_env("TEMPERATURE", 0.7))
+        with patch.dict(os.environ, {"TEMPERATURE": " 0.25 "}, clear=True):
+            self.assertEqual(bot._optional_float_env("TEMPERATURE", 0.7), 0.25)
+        with patch.dict(os.environ, {"TEMPERATURE": "0"}, clear=True):
+            self.assertEqual(bot._optional_float_env("TEMPERATURE", 0.7), 0.0)
+        for bad in ("bad", "nan", "inf", "-inf"):
+            with (
+                self.subTest(bad=bad),
+                patch.dict(os.environ, {"TEMPERATURE": bad}, clear=True),
+                self.assertRaises(SystemExit),
+            ):
+                bot._optional_float_env("TEMPERATURE", 0.7)
+
+        self.assertEqual(
+            bot._redact_url("http://llama-server:8080/v1"),
+            "http://llama-server:8080/v1",
+        )
+        self.assertEqual(
+            bot._redact_url("http://user:secret@llama-server:8080/v1"),
+            "http://***@llama-server:8080/v1",
+        )
+        self.assertEqual(
+            bot._redact_url("https://user:p@ss@[::1]:8443/v1/chat/completions"),
+            "https://***@[::1]:8443/v1/chat/completions",
+        )
+
     def test_import_exits_without_token(self):
-        with patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit):
-            runpy.run_path(bot.__file__, run_name="not_main")
+        for env in ({}, {"DISCORD_TOKEN": "   "}):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True), self.assertRaises(SystemExit):
+                runpy.run_path(bot.__file__, run_name="not_main")
+
+        with patch.dict(os.environ, {"DISCORD_TOKEN": "  test-token  "}, clear=True):
+            namespace = runpy.run_path(bot.__file__, run_name="not_main")
+        self.assertEqual(namespace["DISCORD_TOKEN"], "test-token")
 
     def test_import_exits_for_invalid_integer(self):
         env = {"DISCORD_TOKEN": "test", "MAX_TOKENS": "invalid"}
@@ -241,6 +276,20 @@ class EnvironmentTests(unittest.TestCase):
             namespace = runpy.run_path(bot.__file__, run_name="not_main")
         self.assertEqual(namespace["MAX_RESPONSE_CHARS"], 2000)
         self.assertEqual(namespace["MAX_TOKENS"], 0)
+        self.assertEqual(namespace["TEMPERATURE"], 0.7)
+        self.assertEqual(namespace["API_IDLE_TIMEOUT_SECONDS"], 120)
+
+        blank_opts = {
+            "DISCORD_TOKEN": "test",
+            "SYSTEM_PROMPT": "",
+            "TEMPERATURE": "",
+            "API_IDLE_TIMEOUT_SECONDS": "0",
+        }
+        with patch.dict(os.environ, blank_opts, clear=True):
+            namespace = runpy.run_path(bot.__file__, run_name="not_main")
+        self.assertEqual(namespace["SYSTEM_PROMPT"], "")
+        self.assertIsNone(namespace["TEMPERATURE"])
+        self.assertEqual(namespace["API_IDLE_TIMEOUT_SECONDS"], 1)
 
     def test_concurrency_configuration(self):
         for raw, expected in ((None, 1), ("", 1), ("0", 1), ("-2", 1), ("3", 3)):
@@ -373,6 +422,32 @@ class QueryLlmTests(unittest.IsolatedAsyncioTestCase):
         ):
             await bot.query_llm([])
         self.assertEqual(session.post.call_args.kwargs["json"]["max_tokens"], 4096)
+
+    async def test_blank_system_prompt_and_unset_temperature_are_omitted(self):
+        _, session = self.response(data={"choices": [{"message": {"content": "answer"}}]})
+        messages = [{"role": "user", "content": "hi"}]
+        with (
+            patch.object(bot, "get_http_session", AsyncMock(return_value=session)),
+            patch.object(bot, "SYSTEM_PROMPT", "   "),
+            patch.object(bot, "TEMPERATURE", None),
+            patch.object(bot, "API_BASE_URL", "http://user:secret@llm:8080/v1"),
+            self.assertLogs(bot.log, "INFO") as logs,
+        ):
+            await bot.query_llm(messages)
+        payload = session.post.call_args.kwargs["json"]
+        self.assertEqual(payload["messages"], messages)
+        self.assertNotIn("temperature", payload)
+        self.assertFalse(any("secret" in line for line in logs.output))
+        self.assertTrue(any("http://***@llm:8080/v1/chat/completions" in line for line in logs.output))
+
+        # Explicit 0.0 temperature must still be sent (not treated as falsy).
+        _, zero_session = self.response(data={"choices": [{"message": {"content": "answer"}}]})
+        with (
+            patch.object(bot, "get_http_session", AsyncMock(return_value=zero_session)),
+            patch.object(bot, "TEMPERATURE", 0.0),
+        ):
+            await bot.query_llm(messages)
+        self.assertEqual(zero_session.post.call_args.kwargs["json"]["temperature"], 0.0)
 
     async def test_final_answer_is_limited_after_reasoning_is_removed(self):
         # Reasoning far beyond the limit doesn't count; only the answer does.
@@ -777,8 +852,22 @@ class MessageUtilityTests(unittest.TestCase):
     def test_split_short_newline_space_hard_limit_and_whitespace(self):
         self.assertEqual(bot.split_discord_message("short", 10), ["short"])
         self.assertEqual(bot.split_discord_message("123456\n7890", 10), ["123456", "7890"])
+        self.assertEqual(bot.split_discord_message("1234567890\nabc", 10), ["1234567890", "abc"])
+        self.assertEqual(bot.split_discord_message("1234567890\n", 10), ["1234567890"])
+        # Preserve leading indentation after a newline split.
+        self.assertEqual(bot.split_discord_message("123456\n    code", 10), ["123456", "    code"])
         self.assertEqual(bot.split_discord_message("123456 7890", 10), ["123456", "7890"])
+        self.assertEqual(bot.split_discord_message("1234567890 abc", 10), ["1234567890", "abc"])
         self.assertEqual(bot.split_discord_message("12345678901", 10), ["1234567890", "1"])
+        # Avoid bisecting a <@id> mention on hard splits, while still making progress if at index 0.
+        self.assertEqual(
+            bot.split_discord_message("aaaaaaaa<@1234567890>", 15),
+            ["aaaaaaaa", "<@1234567890>"],
+        )
+        self.assertEqual(
+            bot.split_discord_message("<@12345678901>", 10),
+            ["<@12345678", "901>"],
+        )
         self.assertEqual(bot.split_discord_message("          x", 10), ["x"])
         self.assertEqual(bot.split_discord_message("1234567890 ", 10), ["1234567890"])
 
@@ -807,6 +896,12 @@ class ContextTests(unittest.IsolatedAsyncioTestCase):
         )
         message.content = "<@1>"
         self.assertEqual(await bot.build_context_messages(message, bot_user, 1), ([], {}))
+        # Passing a pre-cleaned prompt avoids re-cleaning the triggering message.
+        with patch.object(bot, "clean_message_content", side_effect=AssertionError("should not clean")):
+            self.assertEqual(
+                await bot.build_context_messages(message, bot_user, 1, prompt="precleaned"),
+                ([{"role": "user", "content": "Alice: precleaned"}], {2: "Alice"}),
+            )
 
     async def test_history_is_oldest_first_and_skips_empty_messages(self):
         bot_user = SimpleNamespace(id=1, name="Bot")
@@ -1176,7 +1271,7 @@ class ClientEventTests(unittest.IsolatedAsyncioTestCase):
             ) as split,
         ):
             await client.on_message(message)
-        build.assert_awaited_once_with(message, user, bot.MAX_CONTEXT_MESSAGES)
+        build.assert_awaited_once_with(message, user, bot.MAX_CONTEXT_MESSAGES, prompt="hello")
         query.assert_awaited_once_with(context)
         split.assert_called_once_with("Hi <@3>\nsecond")
         message.to_reference.assert_called_once_with(fail_if_not_exists=False)
@@ -1559,6 +1654,8 @@ class SupervisionTests(unittest.IsolatedAsyncioTestCase):
         ):
             await bot.run_supervised()
         wait.assert_awaited_once()
+        self.assertGreaterEqual(wait.call_args.kwargs["timeout"], 0.8)
+        self.assertLessEqual(wait.call_args.kwargs["timeout"], 1.2)
         self.assertTrue(clean.started)
 
     async def test_exception_retries_when_wait_completes(self):
@@ -1577,6 +1674,8 @@ class SupervisionTests(unittest.IsolatedAsyncioTestCase):
         ):
             await bot.run_supervised()
         wait.assert_awaited_once()
+        self.assertGreaterEqual(wait.call_args.kwargs["timeout"], 0.8)
+        self.assertLessEqual(wait.call_args.kwargs["timeout"], 1.2)
         self.assertTrue(clean.started)
 
     async def test_requested_gateway_recycle_starts_a_fresh_client(self):

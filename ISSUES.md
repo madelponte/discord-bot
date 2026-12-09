@@ -89,34 +89,38 @@ Findings from the codebase audit, ordered by priority.
 ## Low Priority (P2)
 
 ### 13. `split_discord_message()` formatting edge cases
-- **Status:** Open
+- **Status:** Fixed
 - **Location:** `bot.py` (`split_discord_message`)
 - **Problem:** `rfind("\n", 0, limit)` is off-by-one (`limit + 1` catches boundaries right at `limit`); `.lstrip()` strips indentation on the first line of the next chunk; hard splits at `limit` can bisect a `<@id>` mention or split Markdown code fences.
+- **Resolution:** Updated `rfind` bounds to `limit + 1` for newline and space boundaries, preserved leading indentation on the next chunk after newline splits, and backed off hard cuts to avoid bisecting `<@id>` mentions (while ensuring forward progress when a mention starts at index 0 and keeping the splitter minimal without synthetic fence rewriting).
 
 ### 14. Configuration ergonomics and backend compatibility
-- **Status:** Open
-- **Location:** `bot.py` (module config, `query_llm`)
+- **Status:** Fixed
+- **Location:** `bot.py` (`_optional_float_env`, module config, `query_llm`), `.env.example`, `README.md`, `AGENTS.md`
 - **Problem:**
   - `DISCORD_TOKEN` is not `.strip()`ped like the other env vars.
   - Blank `SYSTEM_PROMPT=""` still sends `{"role": "system", "content": ""}` instead of omitting the system message.
   - `temperature: 0.7` and `API_IDLE_TIMEOUT_SECONDS = 120` are hardcoded (some reasoning models reject `temperature`, and slow prefill can exceed 120s).
   - Config loading, `logging.basicConfig`, and `sys.exit(1)` run at import time.
+- **Resolution:** Stripped `DISCORD_TOKEN` at startup; omitted the `system` message when `SYSTEM_PROMPT` is blank; exposed `TEMPERATURE` (defaults to `0.7`, explicitly blank omits `temperature`, validated as a finite number) and `API_IDLE_TIMEOUT_SECONDS` (defaults to `120`, clamped to `>= 1`) with updated `.env.example`, `README.md`, and `AGENTS.md`. Preserved import-time configuration loading as explicitly documented in `AGENTS.md` and covered by `EnvironmentTests`.
 
 ### 15. Minor code cleanups, log hygiene & efficiency
-- **Status:** Open
-- **Location:** `bot.py` (`on_message`, `build_context_messages`, `record_user_request`, `run_supervised`)
+- **Status:** Fixed
+- **Location:** `bot.py` (`_redact_url`, `query_llm`, `record_user_request`, `_should_send_busy_reply`, `is_allowed_guild_member`, `build_context_messages`, `create_bot`, `run_supervised`)
 - **Problem:**
   - `clean_message_content()` is called twice on the triggering message.
   - `except (discord.Forbidden, discord.HTTPException)` is redundant (`Forbidden` subclasses `HTTPException`).
   - `prompt[:120]` logs user/DM prompts at `INFO` without escaping newlines; `API_BASE_URL` with embedded credentials would be logged in plaintext.
   - `record_user_request()` and `is_allowed_guild_member()` scan their full dicts on every call; reconnect backoff has no jitter.
+- **Resolution:** Passed the pre-cleaned `prompt` into `build_context_messages()` from `on_message()`; simplified `except discord.HTTPException`; escaped logged prompts and `SYSTEM_PROMPT` previews with `%r` and masked embedded URL credentials with `_redact_url()`; switched `_last_request`, `_last_busy_reply`, and `_membership_cache` expiry cleanup to O(1)-amortized head eviction; added `±20%` jitter to reconnect backoff in `run_supervised()`.
 
 ### 16. Compose, CI & documentation drift
-- **Status:** Open
-- **Location:** `compose.yml`, `README.md`, `AGENTS.md`, `.env.example`, `.github/workflows/docker-publish.yml`
+- **Status:** Fixed
+- **Location:** `compose.yml`, `README.md`, `AGENTS.md`, `.env.example`, `.github/workflows/tests.yml`, `.github/workflows/docker-publish.yml`
 - **Problem:**
   - `README.md` recommends `docker compose up -d --build`, but `compose.yml` has no `build:` section.
   - Uncommenting `llama-server` in `compose.yml` fails due to undefined `llm-net` network (and `discord-bot` isn't attached to it) and uses the old `ghcr.io/ggerganov/llama.cpp:server` image org instead of `ggml-org`.
   - `README.md` local `.env` snippet `export $(grep -v '^#' .env | xargs)` breaks on spaces/quotes in `SYSTEM_PROMPT`.
   - `docker-publish.yml` publishes independently of `tests.yml` and uses floating action tags (`@v7`, `@v4`, `@v6`).
   - `AGENTS.md` still claims there is no committed automated test suite; `README.md` omits *Add Reactions* and *Send Messages in Threads* permissions; `.env.example` does not warn that an uncommented blank `SYSTEM_PROMPT=` disables the default prompt.
+- **Resolution:** Updated `compose.yml` to use `ghcr.io/ggml-org/llama.cpp:server` and Compose's default shared network (plus commented external-network wiring); updated `README.md` (`docker compose up -d`, `set -a && source .env && set +a`, Discord permissions, new env vars); added `SYSTEM_PROMPT=`/`TEMPERATURE=` guidance in `.env.example`; updated `AGENTS.md` to document the test suite, 100% coverage requirement, and current configuration/structure; gated `docker-publish.yml` on `tests.yml` via `workflow_call` + `needs: test` (leaving official `actions/*`/`docker/*` major tags unpinned offline to avoid unverified SHAs).

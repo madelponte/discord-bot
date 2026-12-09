@@ -1,7 +1,9 @@
 import asyncio
 import json
 import logging
+import math
 import os
+import random
 import re
 import signal
 import sys
@@ -10,6 +12,7 @@ import traceback
 import weakref
 from collections import deque
 from contextlib import AsyncExitStack, asynccontextmanager
+from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 import discord
@@ -48,8 +51,35 @@ def _int_env(name: str, default: int) -> int:
         sys.exit(1)
 
 
+def _optional_float_env(name: str, default: float) -> float | None:
+    """Read a float env var: absent uses ``default``, blank returns ``None``."""
+    if name not in os.environ:
+        return default
+    raw = os.environ[name].strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        log.fatal("%s must be a number, got %r.", name, raw)
+        sys.exit(1)
+    if not math.isfinite(value):
+        log.fatal("%s must be a finite number, got %r.", name, raw)
+        sys.exit(1)
+    return value
+
+
+def _redact_url(url: str) -> str:
+    """Mask any userinfo credentials in a URL before logging it."""
+    parts = urlsplit(url)
+    if "@" not in parts.netloc:
+        return url
+    _, hostport = parts.netloc.rsplit("@", 1)
+    return urlunsplit((parts.scheme, f"***@{hostport}", parts.path, parts.query, parts.fragment))
+
+
 # --- Configuration from environment variables ---
-DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "")
+DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 if not DISCORD_TOKEN:
     log.fatal("DISCORD_TOKEN is not set! Add it to your .env file.")
     sys.exit(1)
@@ -65,6 +95,9 @@ SYSTEM_PROMPT = os.environ.get(
     "SYSTEM_PROMPT",
     "You are a helpful assistant. Keep responses concise and under 2000 characters.",
 )
+# Optional sampling temperature. Defaults to 0.7 when unset; an explicitly
+# blank value omits ``temperature`` from requests (for models that reject it).
+TEMPERATURE = _optional_float_env("TEMPERATURE", 0.7)
 # Longest final answer the bot will post, in characters, after any reasoning
 # is stripped. The default fits one Discord message; larger values are split.
 MAX_RESPONSE_CHARS = max(1, _int_env("MAX_RESPONSE_CHARS", DISCORD_MESSAGE_LIMIT))
@@ -83,7 +116,7 @@ MAX_CONCURRENT_REQUESTS = max(1, _int_env("MAX_CONCURRENT_REQUESTS", 1))
 # only when the LLM server sends nothing at all (no connection, no tokens, no
 # keep-alives) for this long. A slow model that keeps producing tokens, even
 # reasoning tokens, can generate for as long as it needs.
-API_IDLE_TIMEOUT_SECONDS = 120
+API_IDLE_TIMEOUT_SECONDS = max(1, _int_env("API_IDLE_TIMEOUT_SECONDS", 120))
 # Maximum bytes read for non-200 error body logging.
 API_ERROR_BODY_LIMIT = 500
 # Generous safety caps on LLM responses so a runaway repetition loop or an
@@ -141,16 +174,23 @@ if ALLOWED_GUILD_IDS.strip():
             sys.exit(1)
 
 log.info("--- Configuration ---")
-log.info("API_BASE_URL         = %s", API_BASE_URL)
+log.info("API_BASE_URL         = %s", _redact_url(API_BASE_URL))
 log.info("API_AUTHENTICATION   = %s", "enabled" if API_KEY else "disabled")
 log.info("MODEL_NAME           = %s", MODEL_NAME)
+log.info("TEMPERATURE          = %s", "(server default)" if TEMPERATURE is None else TEMPERATURE)
 log.info("MAX_RESPONSE_CHARS   = %d", MAX_RESPONSE_CHARS)
 log.info("MAX_TOKENS           = %s", MAX_TOKENS or "(server default)")
 log.info("MAX_CONTEXT_MESSAGES = %d", MAX_CONTEXT_MESSAGES)
 log.info("USER_COOLDOWN_SECONDS= %d", USER_COOLDOWN_SECONDS)
 log.info("MAX_CONCURRENT_REQUESTS = %d", MAX_CONCURRENT_REQUESTS)
+log.info("API_IDLE_TIMEOUT_SECONDS = %d", API_IDLE_TIMEOUT_SECONDS)
 log.info("ALLOWED_GUILDS       = %s", allowed_guilds or "(all servers)")
-log.info("SYSTEM_PROMPT        = %s", SYSTEM_PROMPT[:80] + ("..." if len(SYSTEM_PROMPT) > 80 else ""))
+log.info(
+    "SYSTEM_PROMPT        = %s",
+    repr(SYSTEM_PROMPT[:80] + ("..." if len(SYSTEM_PROMPT) > 80 else ""))
+    if SYSTEM_PROMPT.strip()
+    else "(none)",
+)
 log.info("---------------------")
 
 # Per-user cooldown tracking. Kept at module scope so it survives the
@@ -369,16 +409,23 @@ async def query_llm(messages: list[dict]) -> str:
     is prepended here. The reply is streamed so that the idle timeout only
     fires when the server goes silent, not when a model is merely slow.
     """
-    payload = {
+    request_messages = (
+        [{"role": "system", "content": SYSTEM_PROMPT}, *messages]
+        if SYSTEM_PROMPT.strip()
+        else list(messages)
+    )
+    payload: dict[str, object] = {
         "model": MODEL_NAME,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT}, *messages],
-        "temperature": 0.7,
+        "messages": request_messages,
         "stream": True,
     }
+    if TEMPERATURE is not None:
+        payload["temperature"] = TEMPERATURE
     if MAX_TOKENS:
         payload["max_tokens"] = MAX_TOKENS
     url = f"{API_BASE_URL.rstrip('/')}/chat/completions"
-    log.info("POST %s  (%d message(s))", url, len(messages))
+    safe_url = _redact_url(url)
+    log.info("POST %s  (%d message(s))", safe_url, len(messages))
     started = time.monotonic()
 
     try:
@@ -429,14 +476,14 @@ async def query_llm(messages: list[dict]) -> str:
     except _LLMResponseError as e:
         return e.status_message
     except aiohttp.ClientConnectorError as e:
-        log.error("Cannot connect to LLM API at %s: %s", url, e)
+        log.error("Cannot connect to LLM API at %s: %s", safe_url, e)
         return MSG_API_UNREACHABLE
     except asyncio.TimeoutError:
         # aiohttp's connect and read timeouts subclass asyncio.TimeoutError.
         # This means the server went silent, so log no traceback.
         log.error(
             "LLM API at %s sent nothing for %gs (%.0fs into the request).",
-            url, API_IDLE_TIMEOUT_SECONDS, time.monotonic() - started,
+            safe_url, API_IDLE_TIMEOUT_SECONDS, time.monotonic() - started,
         )
         return MSG_API_TIMEOUT
     except Exception as e:
@@ -507,16 +554,23 @@ def split_discord_message(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list
     chunks: list[str] = []
     remaining = text
     while len(remaining) > limit:
-        split_at = remaining.rfind("\n", 0, limit)
-        if split_at < limit // 2:
-            split_at = remaining.rfind(" ", 0, limit)
-        if split_at < limit // 2:
+        split_at = remaining.rfind("\n", 0, limit + 1)
+        if split_at >= limit // 2:
+            chunk = remaining[:split_at].rstrip()
+            remaining = remaining[split_at + 1 :].lstrip("\n")
+        elif (split_at := remaining.rfind(" ", 0, limit + 1)) >= limit // 2:
+            chunk = remaining[:split_at].rstrip()
+            remaining = remaining[split_at + 1 :].lstrip(" ")
+        else:
             split_at = limit
+            mention_start = remaining.rfind("<@", 0, split_at)
+            if mention_start > 0 and ">" not in remaining[mention_start:split_at]:
+                split_at = mention_start
+            chunk = remaining[:split_at].rstrip()
+            remaining = remaining[split_at:]
 
-        chunk = remaining[:split_at].rstrip()
         if chunk:
             chunks.append(chunk)
-        remaining = remaining[split_at:].lstrip()
 
     if remaining:
         chunks.append(remaining)
@@ -529,9 +583,11 @@ def record_user_request(user_id: int, now: float) -> float | None:
         return None
 
     cutoff = now - USER_COOLDOWN_SECONDS
-    stale_user_ids = [uid for uid, last_seen in _last_request.items() if last_seen < cutoff]
-    for uid in stale_user_ids:
-        del _last_request[uid]
+    while _last_request:
+        oldest_uid, oldest_seen = next(iter(_last_request.items()))
+        if oldest_seen >= cutoff:
+            break
+        del _last_request[oldest_uid]
 
     last = _last_request.get(user_id)
     if last is not None:
@@ -539,6 +595,7 @@ def record_user_request(user_id: int, now: float) -> float | None:
         if remaining > 0:
             return remaining
 
+    _last_request.pop(user_id, None)
     _last_request[user_id] = now
     return None
 
@@ -546,8 +603,11 @@ def record_user_request(user_id: int, now: float) -> float | None:
 def _should_send_busy_reply(user_id: int, now: float) -> bool:
     """Return True if a busy reply should be sent to ``user_id``, throttling bursts."""
     cutoff = now - BUSY_REPLY_COOLDOWN_SECONDS
-    for uid in [uid for uid, last_seen in _last_busy_reply.items() if last_seen <= cutoff]:
-        del _last_busy_reply[uid]
+    while _last_busy_reply:
+        oldest_uid, oldest_seen = next(iter(_last_busy_reply.items()))
+        if oldest_seen > cutoff:
+            break
+        del _last_busy_reply[oldest_uid]
     if user_id in _last_busy_reply:
         return False
     _last_busy_reply[user_id] = now
@@ -576,8 +636,11 @@ async def is_allowed_guild_member(client: discord.Client, user_id: int) -> bool:
 
     async with lock:
         now = time.monotonic()
-        for uid in [uid for uid, (expires, _) in _membership_cache.items() if expires <= now]:
-            del _membership_cache[uid]
+        while _membership_cache:
+            oldest_uid, (expires, _) = next(iter(_membership_cache.items()))
+            if expires > now:
+                break
+            del _membership_cache[oldest_uid]
         cached = _membership_cache.get(user_id)
         if cached is not None:
             return cached[1]
@@ -615,6 +678,8 @@ async def build_context_messages(
     message: discord.Message,
     bot_user: discord.ClientUser,
     max_messages: int,
+    *,
+    prompt: str | None = None,
 ) -> tuple[list[dict], dict[int, str]]:
     """Build a multi-turn ``messages`` array from the channel's recent history.
 
@@ -644,7 +709,7 @@ async def build_context_messages(
     if max_messages > 1:
         try:
             recent = [m async for m in message.channel.history(limit=max_messages - 1, before=message)]
-        except (discord.Forbidden, discord.HTTPException) as e:
+        except discord.HTTPException as e:
             log.warning("Could not read channel history: %s", e)
             recent = []
         for msg in reversed(recent):  # history is newest-first -> walk oldest-first
@@ -658,7 +723,8 @@ async def build_context_messages(
                 turns.append(("user", f"{_display_name(msg.author)}: {content}", msg))
 
     # The triggering message is always the final user turn (the actual prompt).
-    prompt = clean_message_content(message, bot_user)
+    if prompt is None:
+        prompt = clean_message_content(message, bot_user)
     if prompt:
         turns.append(("user", f"{_display_name(message.author)}: {prompt}", message))
 
@@ -770,7 +836,7 @@ def create_bot(recycle_requested: asyncio.Event | None = None) -> discord.Client
             log.info("🔒 Restricted to guild IDs: %s", allowed_guilds)
         else:
             log.warning("No ALLOWED_GUILD_IDS set — bot will respond in ALL servers!")
-        log.info("🔗 API endpoint: %s", API_BASE_URL)
+        log.info("🔗 API endpoint: %s", _redact_url(API_BASE_URL))
         log.info("🤖 Model: %s", MODEL_NAME)
 
     @client.event
@@ -879,9 +945,9 @@ def create_bot(recycle_requested: asyncio.Event | None = None) -> discord.Client
         try:
             # Hold capacity through history, generation, and delivery.
             messages, participants = await build_context_messages(
-                message, client.user, MAX_CONTEXT_MESSAGES
+                message, client.user, MAX_CONTEXT_MESSAGES, prompt=prompt
             )
-            log.info("Prompt: %s  (context: %d message(s))", prompt[:120], len(messages))
+            log.info("Prompt: %r  (context: %d message(s))", prompt[:120], len(messages))
 
             async with _typing(message.channel):
                 response = await query_llm(messages)
@@ -1020,10 +1086,11 @@ async def run_supervised() -> int:
             if loop.time() - started_at >= STABLE_AFTER:
                 delay = BASE_DELAY
 
-            log.warning("Restarting bot in %.1fs…", delay)
+            wait_delay = delay * random.uniform(0.8, 1.2)
+            log.warning("Restarting bot in %.1fs…", wait_delay)
             try:
                 # Sleep, but wake immediately if asked to shut down.
-                await asyncio.wait_for(stop.wait(), timeout=delay)
+                await asyncio.wait_for(stop.wait(), timeout=wait_delay)
             except asyncio.TimeoutError:
                 pass
             delay = min(delay * 2, MAX_DELAY)
