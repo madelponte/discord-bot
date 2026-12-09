@@ -1,11 +1,12 @@
 services:
   # ── Your llama.cpp server ──────────────────────────────────
   # Uncomment and adjust if you want compose to manage it too.
-  # If you already run llama-server separately, just make sure
-  # it's on the same Docker network (see below).
+  # Both services share Compose's default network automatically, so the bot can
+  # reach it at http://llama-server:8080/v1. If you already run llama-server in
+  # a separate Compose project, uncomment the shared network blocks below.
   #
   # llama-server:
-  #   image: ghcr.io/ggerganov/llama.cpp:server
+  #   image: ghcr.io/ggml-org/llama.cpp:server
   #   command: >
   #     --model /models/your-model.gguf
   #     --host 0.0.0.0
@@ -15,8 +16,6 @@ services:
   #     - /path/to/your/models:/models
   #   ports:
   #     - "8080:8080"
-  #   networks:
-  #     - llm-net
 
   # ── Discord bot ────────────────────────────────────────────
   discord-bot:
@@ -25,4 +24,10 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    # networks:
+    #   - llm-net
+
+# networks:
+#   llm-net:
+#     external: true
 
