@@ -36,8 +36,8 @@ container image — so it's easy to read, audit, and run anywhere Docker runs.
    whose chat templates require strictly alternating roles work. The bot's own
    error and busy notices are left out of the context.
 5. The conversation is sent as a `chat/completions` request to `API_BASE_URL`
-   with a system prompt, the configured model name, `max_tokens`, and
-   `temperature`. If `API_KEY` is configured, it is sent as an
+   with an optional system prompt, the configured model name, and optional
+   `max_tokens` and `temperature`. If `API_KEY` is configured, it is sent as an
    `Authorization: Bearer …` header. A per-user cooldown
    (`USER_COOLDOWN_SECONDS`) stops a single user from hammering the bot.
 6. While the model generates, the channel shows a typing indicator. The reply is
@@ -69,9 +69,10 @@ shared between separately deployed bot instances.
 
 HTTP calls use a single shared [aiohttp] session (created lazily, reused across
 requests). Replies are requested with `"stream": true`, and the timeout is an
-**idle** timeout: a request fails only if the server sends nothing for 120
-seconds, whether while connecting, before the first token (queueing and prompt
-processing), or between tokens. A slow model that keeps producing tokens,
+**idle** timeout (`API_IDLE_TIMEOUT_SECONDS`, default 120 seconds): a request
+fails only if the server sends nothing for that long, whether while connecting,
+before the first token (queueing and prompt processing), or between tokens. A
+slow model that keeps producing tokens,
 including reasoning tokens, can take as long as it needs, so there is no overall
 time limit; set `MAX_TOKENS` if you want to bound generation. Servers that
 ignore `stream` and return a single JSON body are still supported. Connection
@@ -102,12 +103,14 @@ All configuration is via environment variables. Copy
 | `API_KEY`           |          | *(empty)*                              | API key sent as an `Authorization: Bearer <key>` header. Leave empty for unauthenticated servers. |
 | `MODEL_NAME`        |          | `default`                              | Model name sent in the request body. |
 | `ALLOWED_GUILD_IDS` |          | *(empty = all servers)*                | Comma-separated Discord server IDs the bot is allowed to respond in. When set, DMs are accepted only from members of these servers. |
-| `SYSTEM_PROMPT`     |          | `You are a helpful assistant. …`       | System prompt prepended to every request. |
+| `SYSTEM_PROMPT`     |          | `You are a helpful assistant. …`       | System prompt prepended to every request. Set explicitly blank (`SYSTEM_PROMPT=`) to omit the system message. |
+| `TEMPERATURE`       |          | `0.7`                                  | Sampling temperature sent to the API. Set explicitly blank (`TEMPERATURE=`) to omit `temperature` for models that reject it. |
 | `MAX_RESPONSE_CHARS` |         | `2000`                                 | Maximum length of the posted answer, in characters, after reasoning is removed. Longer answers are truncated with "…". Values above 2000 are split across multiple messages. Clamped to at least `1`. |
 | `MAX_TOKENS`        |          | *(empty = server default)*             | Optional `max_tokens` cap sent to the API. Counts reasoning tokens too, so keep it generous for thinking models. `0` or empty omits it. |
 | `MAX_CONTEXT_MESSAGES` |       | `6`                                    | How many of the channel's most recent messages to include as context (counting the triggering message). `1` = one-shot, no context. |
 | `USER_COOLDOWN_SECONDS` |      | `5`                                    | Minimum seconds between requests from the same user. `0` disables the cooldown. |
 | `MAX_CONCURRENT_REQUESTS` |    | `1`                                    | Maximum active requests across the bot process. Clamped to at least `1`; each user can have only one active request. Busy requests are rejected, not queued. |
+| `API_IDLE_TIMEOUT_SECONDS` |   | `120`                                  | Idle timeout in seconds for connecting to and streaming from the LLM API. Clamped to at least `1`. |
 
 > **Note:** if `ALLOWED_GUILD_IDS` is left empty the bot will respond in **every**
 > server it has been added to, and to direct messages from **anyone** who can
@@ -123,7 +126,8 @@ All configuration is via environment variables. Copy
 2. Under **Bot → Privileged Gateway Intents**, enable **Message Content Intent**
    (the bot needs to read message text to build the prompt).
 3. Invite the bot to your server with the *Send Messages* and *Read Message
-   History* permissions.
+   History* permissions (plus *Send Messages in Threads* if you use it in
+   threads, and *Add Reactions* if you want the cooldown `🕒` reaction).
 4. In a channel, mention it: `@YourBot what's the capital of France?` To follow
    up, reply to its answer — no mention needed. You can also DM the bot
    directly (with `ALLOWED_GUILD_IDS` set, only members of those servers can).
@@ -139,7 +143,7 @@ privileges or writable mounts.
 
 ```bash
 cp .env.example .env   # then edit .env
-docker compose up -d --build
+docker compose up -d
 docker compose logs -f
 ```
 
@@ -162,7 +166,7 @@ docker run -d --env-file .env ghcr.io/madelponte/discord-bot:latest
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-export $(grep -v '^#' .env | xargs)   # or set the variables yourself
+set -a && source .env && set +a   # or set the variables yourself
 python -u bot.py
 ```
 

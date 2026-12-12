@@ -21,7 +21,16 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  test:
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tests.yml
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     # Build pushes to main and same-repo pull requests only. PRs opened from a
     # fork run with a read-only token and no package write access, so building
